@@ -27,13 +27,14 @@
     <string name="night_label">NIGHT</string>
     <string name="fps_fmt">%1$d FPS</string>
     <string name="near_miss_bonus">NEAR MISS +%1$d</string>
-    <string name="controls_hint">Hold ◀ ▶ to steer • Space / NITRO to boost • Down / BRAKE to slow</string>
+    <string name="controls_hint">Drag anywhere or hold ◀ ▶ to steer • NITRO to boost • BRAKE to slow</string>
     <string name="gles_error">OpenGL ES 3.0 is required to run Highway Racer 3D.</string>
     <string name="garage_label">GARAGE</string>
     <string name="garage_title">CUSTOM GARAGE</string>
     <string name="body_kit_label">BODY KIT</string>
     <string name="paint_label">PBR CLEARCOAT PAINT</string>
     <string name="suspension_label">SUSPENSION &amp; STANCE</string>
+    <string name="steer_mode_label">STEERING CONTROLS</string>
     <string name="graphics_label">RENDER ENGINE</string>
     <string name="motion_blur_label">MOTION BLUR</string>
     <string name="shadows_label">SHADOW MAP</string>
@@ -41,4 +42,5 @@
     <string name="done_label">DONE</string>
     <string name="engine_stats_fmt">%1$d INST • %2$d DC</string>
     <string name="blender_badge">OBJ WING</string>
+    <string name="custom_models_hint">Drop supercar.glb in assets/models/ (vinish.dev/free-3d-models/premium-modern-supercars)</string>
 </resources>

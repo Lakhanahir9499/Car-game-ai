@@ -2,6 +2,7 @@ package com.example.game.engine
 
 import com.example.game.model.BodyKitType
 import com.example.game.model.CarPaint
+import com.example.game.model.ControlMode
 import com.example.game.model.GamePhase
 import com.example.game.model.HudSnapshot
 import com.example.game.model.InputState
@@ -10,14 +11,24 @@ import com.example.game.model.TimeOfDay
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
+import kotlin.math.exp
+import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.sign
 import kotlin.math.sin
 import kotlin.random.Random
 
+enum class VehicleType {
+    COUPE,
+    SEDAN,
+    SUV,
+    VAN,
+}
+
 class CarEntity(
     val colorLinear: Rgb,
+    val type: VehicleType,
     val isPlayer: Boolean = false,
 ) {
     val pos = Vec3()
@@ -27,11 +38,27 @@ class CarEntity(
     var nearMissAwarded = false
 }
 
-class TreeEntity(var x: Float, var z: Float, var scale: Float)
+class TreeEntity(
+    var x: Float,
+    var z: Float,
+    var scale: Float,
+    var rotY: Float,
+    val species: Int, // 0 = pine, 1 = broadleaf deciduous
+)
 
 class LampEntity(var side: Float, var z: Float)
 
 class GuardrailPost(var side: Float, var z: Float)
+
+class BuildingEntity(
+    var x: Float,
+    var z: Float,
+    var width: Float,
+    var depth: Float,
+    var height: Float,
+    val style: Int, // 0 = setback spire tower, 1 = modern twin-fin glass, 2 = urban midrise
+    val hasBeacon: Boolean,
+)
 
 class WreckBody(
     val isPlayer: Boolean,
@@ -72,8 +99,6 @@ private class DayNightPreset(
     val hemiIntensity: Float,
     val exposure: Float,
     val nightGlow: Float,
-    val sunScreenX: Float,
-    val sunScreenY: Float,
     val sunDirX: Float,
     val sunDirY: Float,
     val sunDirZ: Float,
@@ -83,6 +108,7 @@ private class DayNightPreset(
 class GameWorld(
     initialBestScore: Int,
     initialSuspension: SuspensionMode,
+    initialControlMode: ControlMode,
     initialBodyKit: BodyKitType,
     initialPaint: CarPaint,
     initialMuted: Boolean,
@@ -100,6 +126,7 @@ class GameWorld(
     var bestScore: Int = initialBestScore
         private set
     var suspensionMode: SuspensionMode = initialSuspension
+    var controlMode: ControlMode = initialControlMode
     var bodyKit: BodyKitType = initialBodyKit
     var carPaint: CarPaint = initialPaint
     var muted: Boolean = initialMuted
@@ -111,6 +138,8 @@ class GameWorld(
     var score = 0f
         private set
     var speed = 0f
+        private set
+    var roadDistance = 0f
         private set
     var isNewBest = false
         private set
@@ -124,31 +153,29 @@ class GameWorld(
     var grassUvOffset = 0f
         private set
 
-    val cameraPos = Vec3(0f, 5f, 9f)
-    val cameraTarget = Vec3(0f, 1f, -8f)
-    var cameraFov = 68f
+    val cameraPos = Vec3(0f, 2.95f, 7.15f)
+    val cameraTarget = Vec3(0f, 1.30f, -26f)
+    var cameraFov = 62f
         private set
     var cameraRoll = 0f
         private set
+    private var smoothCamX = 0f
+    private var smoothCamY = 2.95f
 
-    private var dayClock = 1.0f // lush sunset dusk
+    private var dayClock = 1.0f // Starts in cinematic golden-hour dusk
     val skyTopColor = Rgb()
     val skyHorizonColor = Rgb()
     val fogColor = Rgb()
     val sunColor = Rgb()
     val envGroundColor = Rgb()
-    val sunDir = Vec3(-0.55f, 0.72f, -0.38f)
-    var sunIntensity = 1.85f
+    val sunDir = Vec3(-0.55f, 0.34f, -0.76f)
+    var sunIntensity = 2.3f
         private set
-    var hemiIntensity = 0.56f
+    var hemiIntensity = 0.58f
         private set
-    var exposure = 1.18f
+    var exposure = 1.16f
         private set
-    var nightGlow = 0.35f
-        private set
-    var sunScreenX = 0.32f
-        private set
-    var sunScreenY = 0.56f
+    var nightGlow = 0.38f
         private set
     var worldTime = 0f
         private set
@@ -156,39 +183,49 @@ class GameWorld(
         private set
 
     val lanes = floatArrayOf(-4f, 0f, 4f)
-    val playerCar = CarEntity(Rgb.linearFromHex(initialPaint.hex), isPlayer = true)
+    val playerCar = CarEntity(Rgb.linearFromHex(initialPaint.hex), VehicleType.COUPE, isPlayer = true)
+
     val trafficCars = arrayOf(
-        CarEntity(Rgb.linearFromHex(0x2F7DE1)),
-        CarEntity(Rgb.linearFromHex(0xF2B134)),
-        CarEntity(Rgb.linearFromHex(0x3FBF7F)),
-        CarEntity(Rgb.linearFromHex(0x9B5DE5)),
-        CarEntity(Rgb.linearFromHex(0xEEEEEE)),
-        CarEntity(Rgb.linearFromHex(0xFF7A30)),
+        CarEntity(Rgb.linearFromHex(0xB4BBC4), VehicleType.SEDAN),
+        CarEntity(Rgb.linearFromHex(0x1E334D), VehicleType.SUV),
+        CarEntity(Rgb.linearFromHex(0xD8DCE0), VehicleType.VAN),
+        CarEntity(Rgb.linearFromHex(0x282C34), VehicleType.SEDAN),
+        CarEntity(Rgb.linearFromHex(0x755E4B), VehicleType.SUV),
+        CarEntity(Rgb.linearFromHex(0x223E30), VehicleType.SEDAN),
     )
 
+    // True deterministic 4-corner spring-damper suspension (FL, FR, RL, RR)
+    private val cornerSprings = Array(4) { SpringState() }
+    val wheelTravel = FloatArray(4) // vertical wheel displacement in meters (tires stay planted!)
     private val springRoll = SpringState()
     private val springPitch = SpringState()
     private val springHeave = SpringState()
-    val bodyRoll get() = springRoll.value
-    val bodyPitch get() = springPitch.value
-    val bodyHeave get() = springHeave.value
+    val bodyRoll get() = Math3D.clamp(springRoll.value, -0.14f, 0.14f)
+    val bodyPitch get() = Math3D.clamp(springPitch.value, -0.09f, 0.08f)
+    val bodyHeave get() = Math3D.clamp(springHeave.value, -0.16f, 0.08f)
 
+    // Smooth responsive steering velocity & visual angle
+    private var steerVel = 0f
     var steerVisual = 0f
         private set
     var nitroBlend = 0f
         private set
     var brakeBlend = 0f
         private set
+    var brakeHeat = 0f
+        private set
 
     // Instanced highway props
     val dashZ = FloatArray(30) { -it * 7f }
-    val trees = Array(40) { idx ->
+    val trees = Array(34) { idx ->
         val row = idx / 2
         val side = if (idx % 2 == 0) -1f else 1f
         TreeEntity(
-            x = side * (8.6f + rng.nextFloat() * 6.5f),
-            z = -row * 10f,
-            scale = 0.85f + rng.nextFloat() * 0.42f,
+            x = side * (9.4f + rng.nextFloat() * 5.2f),
+            z = -row * 12f,
+            scale = 0.85f + rng.nextFloat() * 0.48f,
+            rotY = rng.nextFloat() * 6.28f,
+            species = if ((idx + row) % 3 == 0) 0 else 1, // mix of lush broadleaf & evergreen pine
         )
     }
     val lamps = Array(28) { idx ->
@@ -196,11 +233,33 @@ class GameWorld(
         val side = if (idx % 2 == 0) -1f else 1f
         LampEntity(side = side, z = -row * 15f)
     }
-    val guardrailPosts = Array(80) { idx ->
+    val guardrailPosts = Array(56) { idx ->
         val row = idx / 2
         val side = if (idx % 2 == 0) -1f else 1f
-        GuardrailPost(side = side, z = -row * 5f)
+        GuardrailPost(side = side, z = -row * 7.2f)
     }
+
+    // Rich skyline with 3 architectural styles & rooftop aviation beacons on tall spires!
+    val buildings = Array(30) { idx ->
+        val row = idx / 2
+        val side = if (idx % 2 == 0) -1f else 1f
+        val style = idx % 3
+        val h = when (style) {
+            0 -> 34f + rng.nextFloat() * 34f // tall setback spire tower
+            1 -> 26f + rng.nextFloat() * 28f // modern glass twin-fin
+            else -> 14f + rng.nextFloat() * 18f // urban mid-rise apartment
+        }
+        BuildingEntity(
+            x = side * (22f + rng.nextFloat() * 20f),
+            z = -row * 15f,
+            width = if (style == 2) 11f + rng.nextFloat() * 6f else 8.5f + rng.nextFloat() * 5.5f,
+            depth = 9.5f + rng.nextFloat() * 7.5f,
+            height = h,
+            style = style,
+            hasBeacon = style == 0 && h > 42f,
+        )
+    }
+    val gantryZ = FloatArray(3) { -38f - it * 72f }
 
     var wreckActive = false
         private set
@@ -229,51 +288,46 @@ class GameWorld(
     }
 
     val wheelOffsetsX = floatArrayOf(-0.92f, 0.92f, -0.92f, 0.92f)
-    val wheelOffsetsZ = floatArrayOf(-1.15f, -1.15f, 1.15f, 1.15f)
+    val wheelOffsetsZ = floatArrayOf(-1.18f, -1.18f, 1.24f, 1.24f)
 
+    // Cinematic atmospheric lighting presets aligned with true 3D sky dome rays
     private val dayPreset = DayNightPreset(
-        skyTop = Rgb.fromHex(0x4D9DE0),
-        skyHorizon = Rgb.fromHex(0xA4DAFA),
-        fog = Rgb.fromHex(0x94CEF6),
-        sunColor = Rgb.fromHex(0xFFF4E0),
-        envGround = Rgb.fromHex(0x4A5B4B),
-        sunIntensity = 2.6f,
-        hemiIntensity = 0.85f,
-        exposure = 1.05f,
+        skyTop = Rgb.fromHex(0x2B63A3),
+        skyHorizon = Rgb.fromHex(0xBFD3E5),
+        fog = Rgb.fromHex(0xB4C7D8),
+        sunColor = Rgb.fromHex(0xFFF3DA),
+        envGround = Rgb.fromHex(0x383A35),
+        sunIntensity = 2.8f,
+        hemiIntensity = 0.78f,
+        exposure = 1.08f,
         nightGlow = 0f,
-        sunScreenX = 0.25f,
-        sunScreenY = 0.80f,
-        sunDirX = -0.45f, sunDirY = 0.84f, sunDirZ = -0.28f,
+        sunDirX = -0.45f, sunDirY = 0.56f, sunDirZ = -0.69f,
         timeOfDay = TimeOfDay.DAY,
     )
     private val duskPreset = DayNightPreset(
-        skyTop = Rgb.fromHex(0x42306E),
-        skyHorizon = Rgb.fromHex(0xF08A6C),
-        fog = Rgb.fromHex(0xE88268),
-        sunColor = Rgb.fromHex(0xFFB070),
-        envGround = Rgb.fromHex(0x3D2D48),
-        sunIntensity = 2.15f,
+        skyTop = Rgb.fromHex(0x1D284D),
+        skyHorizon = Rgb.fromHex(0xDE8852),
+        fog = Rgb.fromHex(0x9A6958),
+        sunColor = Rgb.fromHex(0xFFB068),
+        envGround = Rgb.fromHex(0x262229),
+        sunIntensity = 2.45f,
         hemiIntensity = 0.62f,
-        exposure = 1.15f,
-        nightGlow = 0.35f,
-        sunScreenX = 0.32f,
-        sunScreenY = 0.56f,
-        sunDirX = -0.62f, sunDirY = 0.54f, sunDirZ = -0.56f,
+        exposure = 1.18f,
+        nightGlow = 0.44f,
+        sunDirX = -0.42f, sunDirY = 0.22f, sunDirZ = -0.88f,
         timeOfDay = TimeOfDay.DUSK,
     )
     private val nightPreset = DayNightPreset(
-        skyTop = Rgb.fromHex(0x05081A),
-        skyHorizon = Rgb.fromHex(0x131B45),
-        fog = Rgb.fromHex(0x0B1030),
-        sunColor = Rgb.fromHex(0x8FA8FF),
-        envGround = Rgb.fromHex(0x141A2E),
-        sunIntensity = 0.72f,
-        hemiIntensity = 0.38f,
-        exposure = 1.25f,
+        skyTop = Rgb.fromHex(0x040714),
+        skyHorizon = Rgb.fromHex(0x1A2544),
+        fog = Rgb.fromHex(0x131B32),
+        sunColor = Rgb.fromHex(0x90AEFA),
+        envGround = Rgb.fromHex(0x121622),
+        sunIntensity = 0.75f,
+        hemiIntensity = 0.36f,
+        exposure = 1.32f,
         nightGlow = 1.0f,
-        sunScreenX = 0.72f,
-        sunScreenY = 0.78f,
-        sunDirX = 0.45f, sunDirY = 0.78f, sunDirZ = -0.42f,
+        sunDirX = 0.36f, sunDirY = 0.38f, sunDirZ = -0.85f,
         timeOfDay = TimeOfDay.NIGHT,
     )
     private val cycle = arrayOf(dayPreset, duskPreset, nightPreset, duskPreset)
@@ -314,21 +368,28 @@ class GameWorld(
         playerCar.wheelSpin = 0f
         playerCar.frontWheelYaw = 0f
 
+        for (cs in cornerSprings) cs.reset()
+        for (i in wheelTravel.indices) wheelTravel[i] = 0f
         springRoll.reset()
         springPitch.reset()
         springHeave.reset()
+        steerVel = 0f
         steerVisual = 0f
         nitroBlend = 0f
         brakeBlend = 0f
+        brakeHeat = 0f
+        smoothCamX = 0f
+        smoothCamY = 2.95f
 
         for (i in trafficCars.indices) {
             val t = trafficCars[i]
             t.rot.set(0f, 0f, 0f)
-            t.pos.set(lanes[i % 3], 0f, -40f - i * 26f)
+            t.pos.set(lanes[i % 3], 0f, -42f - i * 28f)
             t.nearMissAwarded = false
         }
-        speed = 24f
+        speed = 26f
         score = 0f
+        roadDistance = 0f
         isNewBest = false
     }
 
@@ -340,10 +401,10 @@ class GameWorld(
             var laneIdx = rng.nextInt(3)
             if (laneIdx == lastLane) laneIdx = (laneIdx + 1 + rng.nextInt(2)) % 3
             lastLane = laneIdx
-            trafficCars[i].pos.set(lanes[laneIdx], 0f, -42f - i * 27f)
+            trafficCars[i].pos.set(lanes[laneIdx], 0f, -44f - i * 28f)
             trafficCars[i].nearMissAwarded = false
         }
-        speed = 26f
+        speed = 28f
         input.clear()
         phase = GamePhase.PLAYING
         audioEngine.setMuted(muted)
@@ -383,7 +444,7 @@ class GameWorld(
                 farthestLane = laneIndexOf(o.pos.x)
             }
         }
-        val spawnZ = min(farthestZ, -60f) - (25f + rng.nextFloat() * 7f)
+        val spawnZ = min(farthestZ, -66f) - (26f + rng.nextFloat() * 9f)
         var laneIdx = rng.nextInt(3)
         if (laneIdx == farthestLane && rng.nextFloat() < 0.72f) {
             laneIdx = (laneIdx + 1 + rng.nextInt(2)) % 3
@@ -463,28 +524,100 @@ class GameWorld(
     }
 
     private fun scrollWorld(dt: Float) {
-        roadUvOffset = (roadUvOffset + speed * dt * (34f / 400f)) % 1f
-        grassUvOffset = (grassUvOffset + speed * dt * (100f / 400f)) % 1f
+        val dz = speed * dt
+        roadDistance += dz
+        roadUvOffset = (roadUvOffset + dz * (34f / 400f)) % 1f
+        grassUvOffset = (grassUvOffset + dz * (80f / 400f)) % 1f
         for (i in dashZ.indices) {
-            dashZ[i] += speed * dt
+            dashZ[i] += dz
             if (dashZ[i] > 12f) dashZ[i] -= 210f
         }
         for (t in trees) {
-            t.z += speed * dt
+            t.z += dz
             if (t.z > 14f) {
-                t.z -= 200f
+                t.z -= 204f
                 val side = sign(t.x)
-                t.x = side * (8.6f + rng.nextFloat() * 6.5f)
+                t.x = side * (9.4f + rng.nextFloat() * 5.2f)
             }
         }
         for (l in lamps) {
-            l.z += speed * dt
+            l.z += dz
             if (l.z > 14f) l.z -= 210f
         }
         for (g in guardrailPosts) {
-            g.z += speed * dt
+            g.z += dz
             if (g.z > 14f) g.z -= 200f
         }
+        for (b in buildings) {
+            b.z += dz
+            if (b.z > 28f) {
+                b.z -= 225f
+                val side = sign(b.x)
+                b.x = side * (22f + rng.nextFloat() * 20f)
+                b.height = when (b.style) {
+                    0 -> 34f + rng.nextFloat() * 34f
+                    1 -> 26f + rng.nextFloat() * 28f
+                    else -> 14f + rng.nextFloat() * 18f
+                }
+            }
+        }
+        for (i in gantryZ.indices) {
+            gantryZ[i] += dz
+            if (gantryZ[i] > 16f) gantryZ[i] -= 216f
+        }
+    }
+
+    /** Deterministic road expansion-joint + asphalt undulation height under a wheel at world (x, z). */
+    private fun sampleRoadSurface(x: Float, distZ: Float): Float {
+        // Highway concrete joints every 18m create rhythmic realistic suspension thumps
+        val jointPhase = (distZ % 18f) / 18f
+        val jointBump = if (jointPhase < 0.08f) sin(jointPhase / 0.08f * PI.toFloat()) * 0.024f else 0f
+        // Long gentle asphalt crown undulation slightly offset left/right
+        val crown = sin(distZ * 0.16f + x * 0.45f) * 0.011f
+        return jointBump + crown
+    }
+
+    private fun updateFourCornerSuspension(
+        dt: Float,
+        targetDrop: Float,
+        lateralLoad: Float,
+        longitudinalLoad: Float,
+        roadScale: Float,
+    ) {
+        val k = suspensionMode.stiffness
+        val c = suspensionMode.damping
+        val wheelBase = 2.42f
+
+        val frontRoadL = sampleRoadSurface(playerCar.pos.x - 0.9f, roadDistance + wheelBase) * roadScale
+        val frontRoadR = sampleRoadSurface(playerCar.pos.x + 0.9f, roadDistance + wheelBase) * roadScale
+        val rearRoadL = sampleRoadSurface(playerCar.pos.x - 0.9f, roadDistance) * roadScale
+        val rearRoadR = sampleRoadSurface(playerCar.pos.x + 0.9f, roadDistance) * roadScale
+
+        val targets = floatArrayOf(
+            frontRoadL - lateralLoad + longitudinalLoad,
+            frontRoadR + lateralLoad + longitudinalLoad,
+            rearRoadL - lateralLoad - longitudinalLoad,
+            rearRoadR + lateralLoad - longitudinalLoad,
+        )
+
+        // Sub-stepped integration keeps stiff TRACK springs silky stable on every frame rate
+        val subDt = dt * 0.5f
+        for (i in 0 until 4) {
+            cornerSprings[i].stepCustom(targets[i], subDt, k, c)
+            cornerSprings[i].stepCustom(targets[i], subDt, k, c)
+            wheelTravel[i] = Math3D.clamp(
+                (when (i) { 0 -> frontRoadL; 1 -> frontRoadR; 2 -> rearRoadL; else -> rearRoadR }),
+                -0.03f, 0.045f,
+            )
+        }
+
+        val heaveFromCorners = (cornerSprings[0].value + cornerSprings[1].value + cornerSprings[2].value + cornerSprings[3].value) * 0.25f
+        val rollTarget = lateralLoad * 1.45f + ((cornerSprings[1].value + cornerSprings[3].value) - (cornerSprings[0].value + cornerSprings[2].value)) * 0.14f
+        val pitchTarget = Math3D.clamp(longitudinalLoad * 1.65f + ((cornerSprings[0].value + cornerSprings[1].value) - (cornerSprings[2].value + cornerSprings[3].value)) * 0.12f, -0.075f, 0.065f)
+
+        springHeave.stepCustom(targetDrop + heaveFromCorners * 0.85f, dt, k, c)
+        springRoll.stepCustom(rollTarget, dt, k * 1.05f, c * 1.05f)
+        springPitch.stepCustom(pitchTarget, dt, k * 1.05f, c * 1.05f)
     }
 
     private fun triggerCrash(hitIdx: Int) {
@@ -520,8 +653,7 @@ class GameWorld(
             )
         )
 
-        val detachIndices = intArrayOf(0, 2)
-        for (wi in detachIndices) {
+        for (wi in intArrayOf(0, 2)) {
             wheelDetached[wi] = true
             val wx = playerCar.pos.x + wheelOffsetsX[wi]
             val wz = playerCar.pos.z + wheelOffsetsZ[wi]
@@ -557,7 +689,7 @@ class GameWorld(
     private fun updateCrash(realDt: Float) {
         wreckTime += realDt
         val dt = realDt * if (wreckTime < 0.7f) 0.35f else 1f
-        speed *= kotlin.math.exp(-2.2f * dt)
+        speed *= exp(-2.2f * dt)
 
         for (b in wreckBodies) {
             b.vy -= 18f * dt
@@ -576,7 +708,7 @@ class GameWorld(
                     emitParticles(ParticleType.DEBRIS_RED, b.pos.x, 0.4f, b.pos.z, 3)
                 }
                 b.vy = if (b.vy < -2f) -b.vy * 0.35f else 0f
-                val grip = kotlin.math.exp(-3f * dt)
+                val grip = exp(-3f * dt)
                 b.vx *= grip; b.vz *= grip
                 b.rx *= grip; b.ry *= grip; b.rz *= grip
                 if (!b.isWheel) {
@@ -586,8 +718,8 @@ class GameWorld(
                     b.rot.x -= b.rot.x * ease
                 }
             }
-            if (abs(b.pos.x) > 7f) {
-                b.pos.x = sign(b.pos.x) * 7f
+            if (abs(b.pos.x) > 5.4f) {
+                b.pos.x = sign(b.pos.x) * 5.4f
                 b.vx *= -0.4f
             }
 
@@ -632,11 +764,11 @@ class GameWorld(
     }
 
     private fun updateDayNight(dt: Float) {
-        dayClock = (dayClock + dt / 24f) % 4f
+        dayClock = (dayClock + dt / 28f) % 4f
         val i = dayClock.toInt()
         val a = cycle[i]
         val b = cycle[(i + 1) % 4]
-        val f = Math3D.smoothstep(dayClock - i, 0.4f, 1.0f)
+        val f = Math3D.smoothstep(dayClock - i, 0.38f, 1.0f)
 
         skyTopColor.lerpFrom(a.skyTop, b.skyTop, f)
         skyHorizonColor.lerpFrom(a.skyHorizon, b.skyHorizon, f)
@@ -644,17 +776,16 @@ class GameWorld(
         sunColor.lerpFrom(a.sunColor, b.sunColor, f)
         envGroundColor.lerpFrom(a.envGround, b.envGround, f)
 
-        sunDir.set(
-            Math3D.lerp(a.sunDirX, b.sunDirX, f),
-            Math3D.lerp(a.sunDirY, b.sunDirY, f),
-            Math3D.lerp(a.sunDirZ, b.sunDirZ, f),
-        )
+        val sdx = Math3D.lerp(a.sunDirX, b.sunDirX, f)
+        val sdy = Math3D.lerp(a.sunDirY, b.sunDirY, f)
+        val sdz = Math3D.lerp(a.sunDirZ, b.sunDirZ, f)
+        val sLen = hypot(sdx, hypot(sdy, sdz)).coerceAtLeast(1e-5f)
+        sunDir.set(sdx / sLen, sdy / sLen, sdz / sLen)
+
         sunIntensity = Math3D.lerp(a.sunIntensity, b.sunIntensity, f)
         hemiIntensity = Math3D.lerp(a.hemiIntensity, b.hemiIntensity, f)
         exposure = Math3D.lerp(a.exposure, b.exposure, f)
         nightGlow = Math3D.lerp(a.nightGlow, b.nightGlow, f)
-        sunScreenX = Math3D.lerp(a.sunScreenX, b.sunScreenX, f)
-        sunScreenY = Math3D.lerp(a.sunScreenY, b.sunScreenY, f)
 
         currentTimeOfDay = when {
             nightGlow > 0.65f -> TimeOfDay.NIGHT
@@ -664,7 +795,7 @@ class GameWorld(
     }
 
     fun step(rawDt: Float, aspect: Float) {
-        val dt = Math3D.clamp(rawDt, 0.001f, 0.05f)
+        val dt = Math3D.clamp(rawDt, 0.001f, 0.04f)
         if (phase != GamePhase.PAUSED) {
             worldTime += dt
             updateDayNight(dt)
@@ -674,13 +805,19 @@ class GameWorld(
 
         when (phase) {
             GamePhase.MENU -> {
-                speed = if (showGarage) 14f else 24f
+                speed = if (showGarage) 10f else 26f
                 scrollWorld(dt)
-                playerCar.pos.x = if (showGarage) 0f else sin(worldTime * 0.45f) * 2.2f
-                steerVisual = if (showGarage) 0f else cos(worldTime * 0.45f) * 0.25f
-                playerCar.rot.y = if (showGarage) sin(worldTime * 0.35f) * 0.38f else -steerVisual * 0.12f
-                springRoll.stepCustom(steerVisual * 0.05f, dt, suspensionMode.stiffness, suspensionMode.damping)
-                springHeave.stepCustom(targetDrop + sin(worldTime * 3.1f) * 0.015f, dt, suspensionMode.stiffness, suspensionMode.damping)
+                playerCar.pos.x = if (showGarage) 0f else sin(worldTime * 0.42f) * 1.9f
+                steerVisual = if (showGarage) 0f else cos(worldTime * 0.42f) * 0.28f
+                playerCar.rot.y = if (showGarage) sin(worldTime * 0.34f) * 0.46f else -steerVisual * 0.10f
+                playerCar.frontWheelYaw = -steerVisual * 0.18f
+                updateFourCornerSuspension(
+                    dt = dt,
+                    targetDrop = targetDrop,
+                    lateralLoad = if (showGarage) 0f else steerVisual * suspensionMode.rollScale * 0.6f,
+                    longitudinalLoad = if (showGarage) sin(worldTime * 1.8f) * 0.006f else 0f,
+                    roadScale = if (showGarage) 0.25f else 0.7f,
+                )
                 playerCar.wheelSpin += (speed / 0.39f) * dt
                 for (t in trafficCars) {
                     t.pos.z += (speed - 12f) * dt
@@ -691,28 +828,53 @@ class GameWorld(
             GamePhase.PLAYING -> {
                 val nitro = input.nitro
                 val brake = input.brake
-                var target = min(30f + score / 60f, 62f)
-                if (nitro) target += 26f
-                if (brake) target = 15f
-                speed += (target - speed) * dt * 2.0f
+                var target = min(32f + score / 58f, 66f)
+                if (nitro) target += 28f
+                if (brake) target = 16f
+                val accelRate = if (nitro) 3.4f else if (brake) 4.8f else 2.2f
+                speed += (target - speed) * (1f - exp(-accelRate * dt))
 
-                nitroBlend = Math3D.lerp(nitroBlend, if (nitro) 1f else 0f, min(1f, dt * 10f))
-                brakeBlend = Math3D.lerp(brakeBlend, if (brake) 1f else 0f, min(1f, dt * 10f))
+                val smoothFast = 1f - exp(-12f * dt)
+                nitroBlend = Math3D.lerp(nitroBlend, if (nitro) 1f else 0f, smoothFast)
+                brakeBlend = Math3D.lerp(brakeBlend, if (brake) 1f else 0f, smoothFast)
+                brakeHeat = Math3D.clamp(brakeHeat + (if (brake) 1.6f else -0.45f) * dt, 0f, 1f)
 
-                val dir = (if (input.right) 1f else 0f) - (if (input.left) 1f else 0f)
-                steerVisual = Math3D.lerp(steerVisual, dir, min(1f, dt * 14f))
+                // Combined crisp steering from digital buttons + optional smooth direct drag steering
+                val btnDir = if (controlMode != ControlMode.DRAG) {
+                    (if (input.right) 1f else 0f) - (if (input.left) 1f else 0f)
+                } else 0f
+                val dragDir = if (controlMode != ControlMode.BUTTONS) input.analogSteer else 0f
+                val rawDir = Math3D.clamp(btnDir + dragDir, -1f, 1f)
 
-                playerCar.pos.x = Math3D.clamp(playerCar.pos.x + dir * 11.4f * dt, -4.8f, 4.8f)
-                playerCar.rot.y = -steerVisual * 0.12f
-                playerCar.frontWheelYaw = -steerVisual * 0.22f
+                // Velocity-smoothed steering with crisp counter-steer boost (snappy & never floaty!)
+                val reversing = rawDir != 0f && steerVel != 0f && sign(rawDir) != sign(steerVel)
+                val maxLatSpeed = 12.6f * (1f - Math3D.clamp((speed - 36f) / 140f, 0f, 0.22f))
+                val targetVel = rawDir * maxLatSpeed
+                val steerResponse = when {
+                    rawDir == 0f -> 18f // ultra-crisp centering
+                    reversing -> 26f    // instant snap on counter-steer!
+                    else -> 14f         // smooth progressive turn-in
+                }
+                steerVel += (targetVel - steerVel) * (1f - exp(-steerResponse * dt))
+                val nextX = playerCar.pos.x + steerVel * dt
+                playerCar.pos.x = Math3D.clamp(nextX, -4.65f, 4.65f)
+                if (abs(playerCar.pos.x) >= 4.64f && sign(steerVel) == sign(playerCar.pos.x)) {
+                    steerVel *= 0.25f
+                }
+
+                steerVisual = Math3D.clamp(steerVel / maxLatSpeed, -1f, 1f)
+                playerCar.rot.y = -steerVisual * 0.13f
+                playerCar.frontWheelYaw = -steerVisual * 0.24f
                 playerCar.wheelSpin += (speed / 0.39f) * dt
 
-                if (rng.nextFloat() < dt * 5f) {
-                    springHeave.velocity += (rng.nextFloat() - 0.5f) * speed * (if (suspensionMode == SuspensionMode.COMFORT) 0.032f else 0.018f)
-                }
-                springRoll.stepCustom(steerVisual * suspensionMode.rollScale, dt, suspensionMode.stiffness, suspensionMode.damping)
-                springPitch.stepCustom(Math3D.clamp((target - speed) * 0.0032f, -0.07f, 0.06f), dt, suspensionMode.stiffness, suspensionMode.damping)
-                springHeave.stepCustom(targetDrop, dt, suspensionMode.stiffness, suspensionMode.damping)
+                val longLoad = Math3D.clamp((target - speed) * 0.0024f, -0.055f, 0.055f)
+                updateFourCornerSuspension(
+                    dt = dt,
+                    targetDrop = targetDrop,
+                    lateralLoad = steerVisual * suspensionMode.rollScale,
+                    longitudinalLoad = -longLoad, // brake dives nose (-pitch), nitro squats rear (+pitch)
+                    roadScale = Math3D.clamp(speed / 30f, 0.5f, 1.35f),
+                )
 
                 score += speed * dt * 0.5f
                 audioEngine.updateTelemetry(speed, nitro, brake)
@@ -728,9 +890,11 @@ class GameWorld(
                         continue
                     }
 
+                    val dzHit = if (t.type == VehicleType.VAN) 3.95f else 3.45f
+                    val dxHit = if (t.type == VehicleType.VAN) 2.18f else 2.08f
                     val dz = abs(t.pos.z - playerCar.pos.z)
                     val dx = abs(t.pos.x - playerCar.pos.x)
-                    if (dz < 3.4f && dx < 2.12f) {
+                    if (dz < dzHit && dx < dxHit) {
                         triggerCrash(i)
                         break
                     }
@@ -748,23 +912,27 @@ class GameWorld(
             GamePhase.CRASHING, GamePhase.GAME_OVER -> updateCrash(dt)
         }
 
-        // Hero close-up rear-3/4 showcase angle while customizing in Garage!
+        // Critically-damped cinematic chase camera with subtle lateral drift lag!
         if (showGarage) {
-            val targetCamX = sin(worldTime * 0.3f) * 3.1f
-            cameraPos.set(targetCamX, 2.35f, 5.4f)
+            val targetCamX = sin(worldTime * 0.28f) * 3.15f
+            cameraPos.set(targetCamX, 1.88f, 5.1f)
             cameraTarget.set(0f, 0.85f, 0f)
-            cameraFov = if (aspect < 1f) 56f else 48f
+            cameraFov = if (aspect < 1f) 52f else 44f
             cameraRoll = 0f
         } else {
-            val shake = if (wreckActive) max(0f, 1f - wreckTime) * 0.52f else if (nitroBlend > 0.2f) 0.045f * nitroBlend else 0f
-            val camX = playerCar.pos.x * 0.62f + rndCentered(shake)
-            val camY = 5.05f + rndCentered(shake) - nitroBlend * 0.35f
-            val camZ = 9.05f - nitroBlend * 0.65f
-            cameraPos.set(camX, camY, camZ)
-            cameraTarget.set(playerCar.pos.x * 0.62f, 1.0f, -8.5f)
-            val baseFov = if (aspect < 1f) 78f else 63f
-            cameraFov = baseFov + nitroBlend * 11f + Math3D.clamp((speed - 28f) * 0.1f, 0f, 5f)
-            cameraRoll = Math3D.lerp(cameraRoll, -steerVisual * 0.03f, min(1f, dt * 8f))
+            val shake = if (wreckActive) max(0f, 1f - wreckTime) * 0.50f else if (nitroBlend > 0.2f) 0.032f * nitroBlend else 0f
+            val targetCamX = playerCar.pos.x * 0.70f - steerVisual * 0.35f
+            val targetCamY = (if (wreckActive) 4.3f else 2.95f) - nitroBlend * 0.28f + brakeBlend * 0.14f
+            val camEase = 1f - exp(-9.5f * dt)
+            smoothCamX = Math3D.lerp(smoothCamX, targetCamX, camEase)
+            smoothCamY = Math3D.lerp(smoothCamY, targetCamY, camEase)
+
+            val camZ = (if (wreckActive) 8.4f else 7.15f) - nitroBlend * 0.58f + brakeBlend * 0.22f
+            cameraPos.set(smoothCamX + rndCentered(shake), smoothCamY + rndCentered(shake), camZ)
+            cameraTarget.set(playerCar.pos.x * 0.68f, 1.30f, -26f)
+            val baseFov = if (aspect < 1f) 70f else 58f
+            cameraFov = baseFov + nitroBlend * 11f + Math3D.clamp((speed - 28f) * 0.13f, 0f, 5.5f)
+            cameraRoll = Math3D.lerp(cameraRoll, -steerVisual * 0.036f, 1f - exp(-9f * dt))
         }
     }
 
@@ -785,6 +953,7 @@ class GameWorld(
             flashAlpha = flashAlpha,
             speedIntensity = speedIntensity,
             suspensionMode = suspensionMode,
+            controlMode = controlMode,
             bodyKit = bodyKit,
             carPaint = carPaint,
             motionBlurEnabled = motionBlurEnabled,

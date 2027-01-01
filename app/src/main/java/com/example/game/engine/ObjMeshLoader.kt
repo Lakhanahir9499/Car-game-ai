@@ -23,6 +23,8 @@ object ObjMeshLoader {
                     parseObj(reader.lineSequence())
                 }
             }
+        } catch (_: java.io.FileNotFoundException) {
+            null
         } catch (e: Exception) {
             Log.e("ObjMeshLoader", "Failed to load Blender OBJ asset '$assetPath': ${e.message}")
             null

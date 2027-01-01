@@ -13,6 +13,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
@@ -21,6 +22,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -31,6 +33,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.game.engine.AudioEngine
 import com.example.game.engine.GameWorld
 import com.example.game.engine.HighwayRenderer
+import com.example.game.model.ControlMode
 import com.example.game.model.GamePhase
 import com.example.game.model.GamePreferences
 import com.example.game.ui.CrashFlashOverlay
@@ -71,6 +74,7 @@ class MainActivity : ComponentActivity() {
         world = GameWorld(
             initialBestScore = preferences.getBestScore(),
             initialSuspension = preferences.getSuspensionMode(),
+            initialControlMode = preferences.getControlMode(),
             initialBodyKit = preferences.getBodyKit(),
             initialPaint = preferences.getCarPaint(),
             initialMuted = preferences.isMuted(),
@@ -121,6 +125,25 @@ class MainActivity : ComponentActivity() {
                             )
                         }
 
+                        // Silky-smooth direct thumb-drag steering layer (active in BOTH & DRAG modes)
+                        if (hud.phase == GamePhase.PLAYING && hud.controlMode != ControlMode.BUTTONS && !hud.showGarage) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .pointerInput(hud.controlMode) {
+                                        detectHorizontalDragGestures(
+                                            onDragEnd = { world.input.analogSteer = 0f },
+                                            onDragCancel = { world.input.analogSteer = 0f },
+                                            onHorizontalDrag = { change, dragAmount ->
+                                                change.consume()
+                                                val delta = dragAmount / (size.width * 0.14f)
+                                                world.input.analogSteer = (world.input.analogSteer + delta).coerceIn(-1f, 1f)
+                                            },
+                                        )
+                                    },
+                            )
+                        }
+
                         CrashFlashOverlay(alpha = hud.flashAlpha)
 
                         if (!hud.showGarage) {
@@ -154,6 +177,7 @@ class MainActivity : ComponentActivity() {
                             modifier = Modifier.align(Alignment.BottomCenter),
                         ) {
                             TouchControlPad(
+                                showSteerButtons = hud.controlMode != ControlMode.DRAG,
                                 onLeftChange = { world.input.left = it },
                                 onRightChange = { world.input.right = it },
                                 onBrakeChange = { world.input.brake = it },
@@ -212,6 +236,11 @@ class MainActivity : ComponentActivity() {
                                 onSelectSuspension = { mode ->
                                     world.suspensionMode = mode
                                     preferences.setSuspensionMode(mode)
+                                },
+                                onSelectControlMode = { mode ->
+                                    world.controlMode = mode
+                                    world.input.clear()
+                                    preferences.setControlMode(mode)
                                 },
                                 onToggleMotionBlur = {
                                     world.motionBlurEnabled = !world.motionBlurEnabled

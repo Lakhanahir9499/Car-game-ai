@@ -86,6 +86,7 @@ import androidx.compose.ui.unit.sp
 import com.example.R
 import com.example.game.model.BodyKitType
 import com.example.game.model.CarPaint
+import com.example.game.model.ControlMode
 import com.example.game.model.GamePhase
 import com.example.game.model.HudSnapshot
 import com.example.game.model.SuspensionMode
@@ -267,6 +268,10 @@ fun TopTelemetryHud(
                     label = "${hud.bodyKit.label} • ${hud.suspensionMode.label}",
                     accent = HudTextSecondary,
                 )
+                if (hud.phase == GamePhase.PLAYING) {
+                    Spacer(Modifier.height(3.dp))
+                    SuspensionRollBar(roll = hud.susRoll, heave = hud.susHeave)
+                }
             }
 
             Column(horizontalAlignment = Alignment.End) {
@@ -380,6 +385,35 @@ private fun SmallStatusPill(
 }
 
 @Composable
+private fun SuspensionRollBar(roll: Float, heave: Float) {
+    Canvas(
+        modifier = Modifier
+            .width(64.dp)
+            .height(10.dp),
+    ) {
+        val cx = size.width * 0.5f
+        val cy = size.height * 0.5f + (heave * 24f).coerceIn(-2.5f, 2.5f)
+        val tilt = (roll * 46f).coerceIn(-4f, 4f)
+        drawLine(
+            color = Color.White.copy(alpha = 0.25f),
+            start = Offset(cx - 26f, size.height * 0.5f),
+            end = Offset(cx + 26f, size.height * 0.5f),
+            strokeWidth = 1.5f,
+            cap = StrokeCap.Round,
+        )
+        drawLine(
+            color = SpeedCyan.copy(alpha = 0.9f),
+            start = Offset(cx - 20f, cy + tilt),
+            end = Offset(cx + 20f, cy - tilt),
+            strokeWidth = 3f,
+            cap = StrokeCap.Round,
+        )
+        drawCircle(color = GoldAccent, radius = 2.6f, center = Offset(cx - 20f, cy + tilt))
+        drawCircle(color = GoldAccent, radius = 2.6f, center = Offset(cx + 20f, cy - tilt))
+    }
+}
+
+@Composable
 fun NearMissBanner(
     nearMissId: Int,
     bonus: Int,
@@ -420,6 +454,7 @@ fun NearMissBanner(
 
 @Composable
 fun TouchControlPad(
+    showSteerButtons: Boolean,
     onLeftChange: (Boolean) -> Unit,
     onRightChange: (Boolean) -> Unit,
     onBrakeChange: (Boolean) -> Unit,
@@ -434,32 +469,36 @@ fun TouchControlPad(
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.Bottom,
     ) {
-        Row(
-            modifier = Modifier
-                .clip(RoundedCornerShape(22.dp))
-                .background(NightIndigo.copy(alpha = 0.62f))
-                .border(1.dp, NightBorder, RoundedCornerShape(22.dp))
-                .padding(7.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            HoldControlButton(
-                tag = "steer_left_button",
-                contentDescriptionText = stringResource(R.string.steer_left_desc),
-                widthDp = 70, heightDp = 62,
-                idleColor = GlassButtonIdle, pressedColor = GlassButtonPressed,
-                onHoldChange = onLeftChange,
+        if (showSteerButtons) {
+            Row(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(22.dp))
+                    .background(NightIndigo.copy(alpha = 0.62f))
+                    .border(1.dp, NightBorder, RoundedCornerShape(22.dp))
+                    .padding(7.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Icon(Icons.AutoMirrored.Rounded.ArrowBack, null, tint = HudTextPrimary, modifier = Modifier.size(30.dp))
+                HoldControlButton(
+                    tag = "steer_left_button",
+                    contentDescriptionText = stringResource(R.string.steer_left_desc),
+                    widthDp = 70, heightDp = 62,
+                    idleColor = GlassButtonIdle, pressedColor = GlassButtonPressed,
+                    onHoldChange = onLeftChange,
+                ) {
+                    Icon(Icons.AutoMirrored.Rounded.ArrowBack, null, tint = HudTextPrimary, modifier = Modifier.size(30.dp))
+                }
+                HoldControlButton(
+                    tag = "steer_right_button",
+                    contentDescriptionText = stringResource(R.string.steer_right_desc),
+                    widthDp = 70, heightDp = 62,
+                    idleColor = GlassButtonIdle, pressedColor = GlassButtonPressed,
+                    onHoldChange = onRightChange,
+                ) {
+                    Icon(Icons.AutoMirrored.Rounded.ArrowForward, null, tint = HudTextPrimary, modifier = Modifier.size(30.dp))
+                }
             }
-            HoldControlButton(
-                tag = "steer_right_button",
-                contentDescriptionText = stringResource(R.string.steer_right_desc),
-                widthDp = 70, heightDp = 62,
-                idleColor = GlassButtonIdle, pressedColor = GlassButtonPressed,
-                onHoldChange = onRightChange,
-            ) {
-                Icon(Icons.AutoMirrored.Rounded.ArrowForward, null, tint = HudTextPrimary, modifier = Modifier.size(30.dp))
-            }
+        } else {
+            Spacer(Modifier.width(1.dp))
         }
 
         Row(
@@ -652,6 +691,7 @@ fun GarageOverlay(
     onSelectBodyKit: (BodyKitType) -> Unit,
     onSelectPaint: (CarPaint) -> Unit,
     onSelectSuspension: (SuspensionMode) -> Unit,
+    onSelectControlMode: (ControlMode) -> Unit,
     onToggleMotionBlur: () -> Unit,
     onToggleShadows: () -> Unit,
     onToggleClouds: () -> Unit,
@@ -776,6 +816,24 @@ fun GarageOverlay(
                 }
             }
 
+            // Steering Control Mode
+            SectionHeader(stringResource(R.string.steer_mode_label))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                for (mode in ControlMode.entries) {
+                    val selected = hud.controlMode == mode
+                    OptionChip(
+                        label = mode.label,
+                        selected = selected,
+                        accent = SpeedCyan,
+                        onClick = { onSelectControlMode(mode) },
+                        modifier = Modifier.weight(1f).testTag("control_${mode.name.lowercase()}"),
+                    )
+                }
+            }
+
             // Render Engine Toggles (Motion Blur / Shadow Map / Volumetric Clouds)
             SectionHeader(stringResource(R.string.graphics_label))
             Row(
@@ -806,6 +864,14 @@ fun GarageOverlay(
                     modifier = Modifier.weight(1f).testTag("toggle_clouds_button"),
                 )
             }
+
+            Text(
+                text = stringResource(R.string.custom_models_hint),
+                style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                color = HudTextSecondary.copy(alpha = 0.78f),
+                textAlign = TextAlign.Center,
+                modifier = Modifier.fillMaxWidth().padding(top = 2.dp),
+            )
         }
     }
 }

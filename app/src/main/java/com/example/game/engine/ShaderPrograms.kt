@@ -37,9 +37,6 @@ private fun linkProgram(vsSrc: String, fsSrc: String): Int {
     return prog
 }
 
-/**
- * Offscreen directional sun depth shadow map shader (supports both single and instanced draws).
- */
 class ShadowDepthShader(val instanced: Boolean) {
     val program: Int
     val uLightVP: Int
@@ -76,21 +73,19 @@ void main() {
 """
         private const val FS = """#version 300 es
 precision mediump float;
-void main() {
-    // Hardware writes gl_FragCoord.z into depth texture
-}
+void main() {}
 """
     }
 }
 
 /**
- * Full Cook-Torrance GGX PBR shader with:
- * - Procedural equirectangular HDRI IBL reflection & diffuse irradiance
- * - Real tangent-space normal mapping & roughness map variation
- * - 3x3 PCF directional sun shadow mapping
- * - Clearcoat automotive lacquer dual-lobe BRDF
+ * High-quality Cook-Torrance GGX PBR shader with:
+ * - Procedural HDRI IBL reflections + clearcoat automotive dual-lobe BRDF
+ * - Tangent-space normal mapping & roughness-packed albedo textures
+ * - 3x3 PCF directional shadow map
+ * - Ground ambient-occlusion contact grounding for skyscrapers & barriers
  * - Headlight spotlight cone + crash fire point light
- * - Optional GPU instancing (mat4 per-instance attributes)
+ * - Dual emissive facade windows + retroreflective highway signs
  */
 class PbrShader(val instanced: Boolean) {
     val program: Int
@@ -129,6 +124,7 @@ class PbrShader(val instanced: Boolean) {
     val uUseNormalMap: Int
     val uUseAlbedoMap: Int
     val uUseShadows: Int
+    val uEmissiveMapStrength: Int
     val uUvScale: Int
     val uUvOffset: Int
     val uNormalMap: Int
@@ -172,6 +168,7 @@ class PbrShader(val instanced: Boolean) {
         uUseNormalMap = GLES30.glGetUniformLocation(program, "uUseNormalMap")
         uUseAlbedoMap = GLES30.glGetUniformLocation(program, "uUseAlbedoMap")
         uUseShadows = GLES30.glGetUniformLocation(program, "uUseShadows")
+        uEmissiveMapStrength = GLES30.glGetUniformLocation(program, "uEmissiveMapStrength")
         uUvScale = GLES30.glGetUniformLocation(program, "uUvScale")
         uUvOffset = GLES30.glGetUniformLocation(program, "uUvOffset")
         uNormalMap = GLES30.glGetUniformLocation(program, "uNormalMap")
@@ -280,6 +277,7 @@ uniform float uFireIntensity;
 uniform int uUseNormalMap;
 uniform int uUseAlbedoMap;
 uniform int uUseShadows;
+uniform float uEmissiveMapStrength;
 uniform sampler2D uNormalMap;
 uniform sampler2D uAlbedoMap;
 uniform sampler2D uShadowMap;
@@ -310,25 +308,19 @@ vec3 fresnelSchlickRoughness(float cosTheta, vec3 F0, float rough) {
     return F0 + (max(vec3(1.0 - rough), F0) - F0) * pow(f, 5.0);
 }
 
-// Equirectangular HDRI sample with LOD roughness blur emulation
 vec3 sampleHDRI(vec3 dir, float rough) {
     vec2 uv = vec2(atan(dir.z, dir.x) * 0.15915494 + 0.5, asin(clamp(dir.y, -1.0, 1.0)) * 0.31830988 + 0.5);
     vec3 raw = texture(uHdriMap, uv).rgb;
-    // Softly blend toward hemisphere sky/ground irradiance as roughness increases
     float hemi = smoothstep(-0.25, 0.55, dir.y);
-    vec3 broad = mix(uEnvGroundColor * 0.85, uEnvSkyColor * 1.35, hemi);
-    // Boost bright HDR range encoded via squared curve in RGB8 texture
-    vec3 hdr = pow(max(raw, vec3(0.0001)), vec3(2.2)) * 2.8;
-    // Mix between crisp sky reflection and broad irradiance by roughness
-    vec3 env = mix(hdr, broad, clamp(rough * 0.82, 0.0, 0.92));
-    // Add crisp HDR sun highlight lobe
+    vec3 broad = mix(uEnvGroundColor * 0.85, uEnvSkyColor * 1.4, hemi);
+    vec3 hdr = pow(max(raw, vec3(0.0001)), vec3(2.2)) * 2.85;
+    vec3 env = mix(hdr, broad, clamp(rough * 0.78, 0.0, 0.90));
     vec3 L = normalize(uSunDir);
-    float sunSpec = pow(max(dot(dir, L), 0.0001), mix(96.0, 6.0, rough));
-    env += uSunColor * sunSpec * uSunIntensity * 1.35;
+    float sunSpec = pow(max(dot(dir, L), 0.0001), mix(112.0, 7.0, rough));
+    env += uSunColor * sunSpec * uSunIntensity * 1.5;
     return env;
 }
 
-// 3x3 PCF soft shadow map lookup with slope-scaled bias
 float computeShadow(float ndl) {
     if (uUseShadows == 0) return 1.0;
     vec3 proj = vLightClipPos.xyz / max(vLightClipPos.w, 0.0001);
@@ -336,7 +328,7 @@ float computeShadow(float ndl) {
     if (proj.x < 0.01 || proj.x > 0.99 || proj.y < 0.01 || proj.y > 0.99 || proj.z > 0.995) {
         return 1.0;
     }
-    float bias = max(0.0055 * (1.0 - ndl), 0.0018);
+    float bias = max(0.0052 * (1.0 - ndl), 0.0016);
     float texel = 1.0 / 1024.0;
     float lit = 0.0;
     for (int x = -1; x <= 1; x++) {
@@ -345,25 +337,42 @@ float computeShadow(float ndl) {
             lit += (proj.z - bias <= d) ? 1.0 : 0.0;
         }
     }
-    return mix(0.32, 1.0, lit / 9.0);
+    return mix(0.28, 1.0, lit / 9.0);
 }
 
 void main() {
     vec3 N = normalize(vNormal);
     float rough = clamp(uRoughness, 0.04, 1.0);
+    float metal = uMetalness;
 
     if (uUseNormalMap == 1) {
         vec3 mapN = texture(uNormalMap, vUv).xyz * 2.0 - 1.0;
-        // Analytical tangent basis for roads & terrain
-        N = normalize(vec3(N.x + mapN.x * 0.52, N.y, N.z + mapN.y * 0.52));
+        N = normalize(vec3(N.x + mapN.x * 0.55, N.y, N.z + mapN.y * 0.55));
     }
 
     vec3 albedo = uBaseColor;
+    vec3 texEmissive = vec3(0.0);
+    float groundAo = 1.0;
     if (uUseAlbedoMap == 1) {
         vec4 texSample = texture(uAlbedoMap, vUv);
         albedo = pow(max(texSample.rgb, vec3(0.0001)), vec3(2.2));
-        // Alpha channel carries subtle asphalt roughness variation (tire tracks are slightly glossier!)
-        rough = clamp(rough * mix(0.72, 1.18, texSample.a), 0.08, 1.0);
+        rough = clamp(rough * mix(0.56, 1.18, texSample.a), 0.14, 1.0);
+    } else if (uUseAlbedoMap == 2) {
+        // Skyscraper & apartment facades: unlit panels reflect sky cleanly like glass!
+        vec4 texSample = texture(uAlbedoMap, vUv);
+        albedo = pow(max(texSample.rgb, vec3(0.0001)), vec3(2.2));
+        if (texSample.a > 0.05) {
+            texEmissive = albedo * texSample.a * uEmissiveMapStrength;
+            rough = 0.22;
+        } else {
+            rough = mix(0.55, 0.16, metal);
+        }
+        // Subtle atmospheric AO darkening near base of skyscrapers so they feel grounded
+        groundAo = smoothstep(-0.2, 7.5, vWorldPos.y) * 0.45 + 0.55;
+    } else if (uUseAlbedoMap == 3) {
+        vec4 texSample = texture(uAlbedoMap, vUv);
+        albedo = pow(max(texSample.rgb, vec3(0.0001)), vec3(2.2));
+        texEmissive = albedo * 0.50 * uEmissiveMapStrength;
     }
 
     vec3 V = normalize(uCameraPos - vWorldPos);
@@ -375,61 +384,58 @@ void main() {
     float ndh = max(dot(N, H), 0.0001);
     float hdv = max(dot(H, V), 0.0001);
 
-    // Cook-Torrance GGX direct sun lighting
-    vec3 F0 = mix(vec3(0.04), albedo, uMetalness);
+    vec3 F0 = mix(vec3(0.04), albedo, metal);
     float NDF = distributionGGX(ndh, rough);
     float G = geometrySchlickGGX(ndv, rough) * geometrySchlickGGX(ndl, rough);
     vec3 F = fresnelSchlick(hdv, F0);
     vec3 specBRDF = (NDF * G * F) / max(4.0 * ndv * ndl, 0.001);
-    vec3 kD = (vec3(1.0) - F) * (1.0 - uMetalness);
+    vec3 kD = (vec3(1.0) - F) * (1.0 - metal);
 
     float shadow = computeShadow(ndl);
     vec3 sunRadiance = uSunColor * uSunIntensity;
     vec3 directLo = (kD * albedo / PI + specBRDF) * sunRadiance * ndl * shadow;
 
-    // Clearcoat automotive lacquer second lobe
     vec3 clearcoatOut = vec3(0.0);
     if (uClearcoat > 0.01) {
         float ccRough = clamp(uClearcoatRoughness, 0.04, 0.5);
         float ccNDF = distributionGGX(ndh, ccRough);
         float ccG = geometrySchlickGGX(ndv, ccRough) * geometrySchlickGGX(ndl, ccRough);
         vec3 ccF = fresnelSchlick(hdv, vec3(0.04)) * uClearcoat;
-        clearcoatOut += ((ccNDF * ccG * ccF) / max(4.0 * ndv * ndl, 0.001)) * sunRadiance * ndl * shadow * 1.4;
+        clearcoatOut += ((ccNDF * ccG * ccF) / max(4.0 * ndv * ndl, 0.001)) * sunRadiance * ndl * shadow * 1.65;
     }
 
-    // HDRI Image-Based Lighting (diffuse irradiance + roughness-aware specular reflection)
     vec3 R = reflect(-V, N);
     vec3 F_ibl = fresnelSchlickRoughness(ndv, F0, rough);
-    vec3 kD_ibl = (vec3(1.0) - F_ibl) * (1.0 - uMetalness);
+    vec3 kD_ibl = (vec3(1.0) - F_ibl) * (1.0 - metal);
     vec3 irradiance = sampleHDRI(N, 0.92);
     vec3 prefiltered = sampleHDRI(R, rough);
-    vec3 ambient = (kD_ibl * albedo * irradiance * 0.55 + prefiltered * F_ibl * mix(0.95, 0.18, rough)) * (0.42 + uHemiIntensity * 0.72);
+    vec3 ambient = (kD_ibl * albedo * irradiance * 0.58 + prefiltered * F_ibl * mix(1.05, 0.20, rough)) * (0.42 + uHemiIntensity * 0.72) * groundAo;
 
     if (uClearcoat > 0.01) {
         vec3 ccEnv = sampleHDRI(R, uClearcoatRoughness);
         float ccFres = fresnelSchlickRoughness(ndv, vec3(0.04), uClearcoatRoughness).r * uClearcoat;
-        clearcoatOut += ccEnv * ccFres * 0.78;
+        // Subtle showroom rim highlight along curved fender shoulders
+        float rim = pow(max(1.0 - ndv, 0.0001), 3.6) * 0.22 * uClearcoat;
+        clearcoatOut += ccEnv * (ccFres * 0.92 + rim);
     }
 
     vec3 color = ambient + directLo + clearcoatOut;
 
-    // Headlight spotlight cone illuminating road & cars ahead at dusk/night
     if (uHeadlightIntensity > 0.01) {
         vec3 toFrag = vWorldPos - uHeadlightPos;
         float dist = length(toFrag);
-        if (dist < 62.0) {
+        if (dist < 66.0) {
             vec3 ld = toFrag / max(dist, 0.001);
             float cosAng = dot(ld, normalize(uHeadlightDir));
-            float cone = smoothstep(0.75, 0.93, cosAng);
-            float atten = max(0.0, 1.0 - dist / 62.0);
+            float cone = smoothstep(0.74, 0.93, cosAng);
+            float atten = max(0.0, 1.0 - dist / 66.0);
             atten *= atten;
             float lndl = max(dot(N, -ld), 0.0);
-            float roadLift = N.y > 0.8 ? 0.65 : lndl;
-            color += (albedo * (1.0 - uMetalness) * roadLift + vec3(0.07)) * vec3(1.0, 0.92, 0.74) * uHeadlightIntensity * cone * atten * 2.3;
+            float roadLift = N.y > 0.8 ? 0.68 : lndl;
+            color += (albedo * (1.0 - metal) * roadLift + vec3(0.08)) * vec3(1.0, 0.94, 0.78) * uHeadlightIntensity * cone * atten * 2.5;
         }
     }
 
-    // Crash fire flickering point light
     if (uFireIntensity > 0.01) {
         vec3 toLight = uFirePos - vWorldPos;
         float dist = length(toLight);
@@ -441,16 +447,14 @@ void main() {
         }
     }
 
-    // Emissive lights (taillights, headlights, neon underglow)
-    color += uEmissive;
+    color += uEmissive + texEmissive;
 
-    // Distance fog blended in linear space so post-process ACES tone-mapping handles everything cleanly
+    // Smooth atmospheric perspective haze matching the 3D horizon sky color
     float camDist = length(vWorldPos - uCameraPos);
     float fogFactor = smoothstep(uFogNear, uFogFar, camDist);
     vec3 fogLin = pow(max(uFogColor, vec3(0.0001)), vec3(2.2));
     color = mix(color * uExposure, fogLin, fogFactor);
 
-    // Output soft-compressed linear for post-process motion blur + ACES tone map
     fragColor = vec4(clamp(color / (color + vec3(1.0)), 0.0, 1.0), 1.0);
 }
 """
@@ -517,62 +521,80 @@ void main() {
 }
 
 /**
- * Sky dome shader with animated raymarched volumetric FBM clouds, sun scattering silver lining,
- * and twinkling night stars.
+ * True 3D camera-ray atmospheric sky dome shader:
+ * - Accurate Rayleigh sky gradient locked to real 3D camera horizon
+ * - Mie golden sun scattering glow + crisp solar/lunar disc
+ * - 3D perspective-projected cumulus billows & high-altitude wispy cirrus streaks (no stretching!)
+ * - Warm distant metropolis horizon light dome at dusk/night
+ * - Twinkling starfield at night
  */
 class SkyShader {
     val program: Int
     val uTopColor: Int
     val uHorizonColor: Int
-    val uSunDirScreen: Int
+    val uSunDir: Int
     val uSunColor: Int
     val uNightFactor: Int
     val uTime: Int
     val uCloudDensity: Int
-    val uCamPanX: Int
+    val uCamForward: Int
+    val uCamRight: Int
+    val uCamUp: Int
+    val uTanHalfFov: Int
+    val uAspect: Int
 
     init {
         program = linkProgram(VS, FS)
         uTopColor = GLES30.glGetUniformLocation(program, "uTopColor")
         uHorizonColor = GLES30.glGetUniformLocation(program, "uHorizonColor")
-        uSunDirScreen = GLES30.glGetUniformLocation(program, "uSunDirScreen")
+        uSunDir = GLES30.glGetUniformLocation(program, "uSunDir")
         uSunColor = GLES30.glGetUniformLocation(program, "uSunColor")
         uNightFactor = GLES30.glGetUniformLocation(program, "uNightFactor")
         uTime = GLES30.glGetUniformLocation(program, "uTime")
         uCloudDensity = GLES30.glGetUniformLocation(program, "uCloudDensity")
-        uCamPanX = GLES30.glGetUniformLocation(program, "uCamPanX")
+        uCamForward = GLES30.glGetUniformLocation(program, "uCamForward")
+        uCamRight = GLES30.glGetUniformLocation(program, "uCamRight")
+        uCamUp = GLES30.glGetUniformLocation(program, "uCamUp")
+        uTanHalfFov = GLES30.glGetUniformLocation(program, "uTanHalfFov")
+        uAspect = GLES30.glGetUniformLocation(program, "uAspect")
     }
 
     companion object {
         private const val VS = """#version 300 es
 precision highp float;
-out vec2 vUv;
+out vec2 vNdc;
 void main() {
     vec2 pos[3] = vec2[3](
         vec2(-1.0, -1.0),
         vec2( 3.0, -1.0),
         vec2(-1.0,  3.0)
     );
-    vUv = pos[gl_VertexID] * 0.5 + 0.5;
+    vNdc = pos[gl_VertexID];
     gl_Position = vec4(pos[gl_VertexID], 0.9999, 1.0);
 }
 """
         private const val FS = """#version 300 es
 precision highp float;
-in vec2 vUv;
+in vec2 vNdc;
+
 uniform vec3 uTopColor;
 uniform vec3 uHorizonColor;
-uniform vec2 uSunDirScreen;
+uniform vec3 uSunDir;
 uniform vec3 uSunColor;
 uniform float uNightFactor;
 uniform float uTime;
 uniform float uCloudDensity;
-uniform float uCamPanX;
+uniform vec3 uCamForward;
+uniform vec3 uCamRight;
+uniform vec3 uCamUp;
+uniform float uTanHalfFov;
+uniform float uAspect;
+
 out vec4 fragColor;
 
 float hash21(vec2 p) {
-    p = fract(p * vec2(123.34, 456.21));
-    p += dot(p, p + 45.32);
+    p = fract(p * vec2(127.1, 311.7));
+    p += dot(p, p + 34.23);
     return fract(p.x * p.y);
 }
 
@@ -590,73 +612,80 @@ float vnoise(vec2 p) {
 float fbm(vec2 p) {
     float v = 0.0;
     float a = 0.52;
-    mat2 rot = mat2(0.8, 0.6, -0.6, 0.8);
+    mat2 rot = mat2(0.80, 0.60, -0.60, 0.80);
     for (int i = 0; i < 4; i++) {
         v += a * vnoise(p);
-        p = rot * p * 2.03 + vec2(1.7, 9.2);
+        p = rot * p * 2.04 + vec2(2.3, 7.1);
         a *= 0.5;
     }
     return v;
 }
 
 void main() {
-    float h = clamp((vUv.y - 0.36) / 0.64, 0.0, 1.0);
-    vec3 sky = mix(uHorizonColor, uTopColor, pow(max(h, 0.0001), 0.68));
+    // Reconstruct exact 3D world-space ray matching camera perspective & roll!
+    vec3 rd = normalize(uCamForward + uCamRight * (vNdc.x * uAspect * uTanHalfFov) + uCamUp * (vNdc.y * uTanHalfFov));
+    vec3 sunD = normalize(uSunDir);
 
-    // Glowing sun / moon halo
-    float d = length((vUv - uSunDirScreen) * vec2(1.4, 1.0));
-    float halo = exp(-d * 4.5) * 0.45;
-    float disc = smoothstep(0.055, 0.032, d);
-    sky += uSunColor * (halo + disc * 0.9) * smoothstep(0.35, 0.48, vUv.y);
+    float elev = clamp(rd.y, 0.0, 1.0);
+    // Physically-inspired Rayleigh zenith curve
+    float rayleighT = pow(max(elev, 0.0001), 0.52);
+    vec3 sky = mix(uHorizonColor, uTopColor, rayleighT);
 
-    // Twinkling night stars behind clouds
-    if (uNightFactor > 0.05 && vUv.y > 0.50) {
-        vec2 cell = floor(vUv * vec2(140.0, 90.0));
+    // Subtle warm/indigo horizon city-glow band right above the treeline
+    float horBand = exp(-max(rd.y, 0.0) * 14.0);
+    vec3 cityGlow = mix(uSunColor * 0.28, vec3(0.28, 0.20, 0.42), uNightFactor);
+    sky += cityGlow * horBand * 0.65;
+
+    // Mie solar forward scattering + crisp sun/moon disc
+    float mu = max(dot(rd, sunD), 0.0);
+    float mieGlow = pow(max(mu, 0.0001), 7.0) * 0.34 + pow(max(mu, 0.0001), 42.0) * 0.42;
+    float disc = smoothstep(0.9982, 0.9994, mu);
+    sky += uSunColor * (mieGlow + disc * 1.45) * smoothstep(-0.02, 0.06, rd.y);
+
+    // Subtle twinkling stars in the upper night sky
+    if (uNightFactor > 0.08 && rd.y > 0.05) {
+        vec2 starUv = vec2(atan(rd.z, rd.x) * 38.0, asin(clamp(rd.y, -1.0, 1.0)) * 38.0);
+        vec2 cell = floor(starUv);
         float rnd = hash21(cell);
-        if (rnd > 0.992) {
-            float twinkle = 0.55 + 0.45 * sin(uTime * 3.0 + rnd * 120.0);
-            float elev = smoothstep(0.50, 0.82, vUv.y);
-            sky += vec3(0.85, 0.92, 1.0) * twinkle * elev * uNightFactor * 0.9;
+        if (rnd > 0.986) {
+            vec2 f = fract(starUv) - 0.5;
+            float starDot = smoothstep(0.18, 0.02, length(f));
+            float twinkle = 0.55 + 0.45 * sin(uTime * 2.8 + rnd * 140.0);
+            sky += vec3(0.86, 0.92, 1.0) * starDot * twinkle * smoothstep(0.05, 0.28, rd.y) * uNightFactor * 0.95;
         }
     }
 
-    // Layered raymarched volumetric clouds overhead
-    if (uCloudDensity > 0.05 && vUv.y > 0.42) {
-        float viewElev = max(vUv.y - 0.36, 0.06);
-        vec2 basePlane = vec2((vUv.x - 0.5 + uCamPanX * 0.025) / viewElev * 0.95, 1.0 / viewElev * 0.62);
-        vec2 drift = vec2(uTime * 0.045, uTime * 0.14);
+    // 3D perspective-projected clouds (real flat-plane raycast = crisp depth & zero vertical stretch!)
+    if (uCloudDensity > 0.05 && rd.y > 0.03) {
+        // High-altitude wispy cirrus streaks
+        vec2 cirrusUv = rd.xz / (rd.y + 0.14) * 1.15 + vec2(uTime * 0.015, uTime * 0.042);
+        float cirrus = smoothstep(0.54, 0.84, fbm(cirrusUv * vec2(1.9, 0.65))) * 0.35;
+        vec3 cirrusCol = mix(vec3(0.98, 0.96, 0.94), uSunColor * 1.25, 0.45 + 0.3 * mu);
+        sky = mix(sky, cirrusCol, cirrus * smoothstep(0.04, 0.22, rd.y) * (1.0 - uNightFactor * 0.65));
 
-        vec3 accumColor = vec3(0.0);
-        float transmittance = 1.0;
-
-        // 5 volumetric slices stacked in altitude with sun silver-lining scattering
-        float sunDist = clamp(1.0 - d * 1.4, 0.0, 1.0);
-        vec3 baseShade = mix(vec3(0.52, 0.56, 0.68), vec3(0.11, 0.13, 0.24), uNightFactor);
-        vec3 litTop = mix(vec3(1.05, 1.02, 0.98), uSunColor * 1.35, 0.52);
-
-        for (int s = 0; s < 5; s++) {
-            float layerH = 1.0 + float(s) * 0.18;
-            vec2 p = basePlane * layerH + drift * (0.8 + float(s) * 0.12);
-            float dens = fbm(p);
-            float cloud = smoothstep(0.46, 0.78, dens) * uCloudDensity;
-            if (cloud > 0.01) {
-                // Directional sun scatter sample offset toward sun position
-                vec2 toSun = normalize(uSunDirScreen - vUv + vec2(0.0001)) * 0.14;
-                float litDens = fbm(p + toSun);
-                float lightTerm = clamp(1.0 - (litDens - dens) * 3.1, 0.15, 1.0);
-                float heightTerm = float(s) / 4.0;
-                vec3 cCol = mix(baseShade, litTop, clamp(lightTerm * 0.7 + heightTerm * 0.35 + sunDist * 0.3, 0.0, 1.0));
-                float a = cloud * 0.36 * (0.7 + heightTerm * 0.3);
-                accumColor += cCol * a * transmittance;
-                transmittance *= (1.0 - a);
-                if (transmittance < 0.05) break;
-            }
+        // Main low cumulus cloud deck with directional sunlight silver lining
+        vec2 cloudUv = rd.xz / (rd.y + 0.18) * 1.55 + vec2(uTime * 0.028, uTime * 0.085);
+        float dMain = fbm(cloudUv);
+        float dLit = fbm(cloudUv + sunD.xz * 0.14);
+        float cov = smoothstep(0.45, 0.78, dMain) * uCloudDensity;
+        if (cov > 0.01) {
+            float selfShade = clamp(1.0 - (dLit - dMain) * 3.8, 0.18, 1.0);
+            float forwardScatter = pow(max(mu, 0.0001), 4.0) * 0.55;
+            vec3 shadowCol = mix(vec3(0.42, 0.47, 0.58), vec3(0.10, 0.12, 0.22), uNightFactor);
+            vec3 brightCol = mix(vec3(1.08, 1.05, 1.00), uSunColor * 1.38, 0.55);
+            vec3 cloudCol = mix(shadowCol, brightCol, clamp(selfShade * 0.75 + forwardScatter, 0.0, 1.0));
+            // Fade smoothly into horizon haze so clouds never show hard edges
+            float distFade = smoothstep(0.03, 0.22, rd.y);
+            sky = mix(sky, cloudCol, cov * 0.78 * distFade);
         }
-        float horizonFade = smoothstep(0.42, 0.58, vUv.y);
-        sky = mix(sky, accumColor + sky * transmittance, horizonFade);
     }
 
-    // Softly encode sky into same Reinhard-compressed space as PBR pass for unified motion blur + ACES tone map
+    // Subtle below-horizon ground fallback matching fog
+    if (rd.y < 0.0) {
+        sky = mix(uHorizonColor, uTopColor * 0.35, clamp(-rd.y * 2.5, 0.0, 1.0));
+    }
+
+    // Encode into Reinhard-compressed linear space for unified post-process ACES tone-mapping
     vec3 skyLin = pow(max(sky, vec3(0.0001)), vec3(2.2));
     fragColor = vec4(skyLin / (skyLin + vec3(1.0)), 1.0);
 }
@@ -665,10 +694,10 @@ void main() {
 }
 
 /**
- * Full-screen post-process shader:
- * - Speed-reactive directional radial motion blur centered on highway vanishing point
- * - Subtle bloom glow on bright headlights/taillights/nitro
- * - ACES filmic tone mapping & sRGB gamma output
+ * Crisp full-screen post-process pipeline:
+ * - Speed-reactive radial motion blur masking out the player car so it stays razor-sharp
+ * - Subtle chromatic punch during Nitro
+ * - Filmic HDR bloom + ACES tone mapping + rich subtle saturation lift & vignette
  */
 class PostProcessShader {
     val program: Int
@@ -713,17 +742,15 @@ vec3 acesFilm(vec3 x) {
 }
 
 void main() {
-    vec2 center = vec2(0.5, 0.56);
+    vec2 center = vec2(0.5, 0.55);
     vec2 delta = vUv - center;
     float dist = length(delta);
 
-    // Mask blur off center car so player car stays razor-sharp while road & trees streak past!
-    float radialMask = smoothstep(0.18, 0.62, dist);
-    vec2 blurVec = delta * (uBlurStrength * radialMask * 0.085);
+    float radialMask = smoothstep(0.20, 0.65, dist);
+    vec2 blurVec = delta * (uBlurStrength * radialMask * 0.075);
 
     vec3 accum = vec3(0.0);
     if (uBlurStrength > 0.015) {
-        // 7-tap radial velocity motion blur
         for (int i = 0; i < 7; i++) {
             float t = float(i) / 6.0;
             vec3 s = texture(uSceneTex, clamp(vUv - blurVec * t, 0.001, 0.999)).rgb;
@@ -734,27 +761,27 @@ void main() {
         accum = texture(uSceneTex, vUv).rgb;
     }
 
-    // Subtle chromatic edge split during Nitro boost for thrilling speed punch!
     if (uNitroBoost > 0.05) {
-        float ca = uNitroBoost * radialMask * 0.006;
+        float ca = uNitroBoost * radialMask * 0.0055;
         float r = texture(uSceneTex, clamp(vUv + delta * ca, 0.001, 0.999)).r;
         float b = texture(uSceneTex, clamp(vUv - delta * ca, 0.001, 0.999)).b;
-        accum.r = mix(accum.r, r, 0.55);
-        accum.b = mix(accum.b, b, 0.55);
+        accum.r = mix(accum.r, r, 0.52);
+        accum.b = mix(accum.b, b, 0.52);
     }
 
-    // Unpack soft-compressed linear HDR back to linear radiance
     vec3 hdr = accum / max(vec3(1.0) - accum, vec3(0.025));
 
-    // Subtle bloom lift on high-energy lights (taillights, nitro flames, streetlamps)
     float lum = dot(hdr, vec3(0.2126, 0.7152, 0.0722));
-    if (lum > 1.2) {
-        hdr += hdr * (lum - 1.2) * 0.14;
+    if (lum > 1.15) {
+        hdr += hdr * (lum - 1.15) * 0.16;
     }
 
-    // ACES Filmic tone mapping + subtle cinematic vignette
-    vec3 mapped = acesFilm(hdr * 1.12);
-    float vig = 1.0 - smoothstep(0.45, 1.08, dist) * uVignette;
+    vec3 mapped = acesFilm(hdr * 1.18);
+    // Subtle saturation lift for crisp high-contrast automotive look
+    float mlum = dot(mapped, vec3(0.2126, 0.7152, 0.0722));
+    mapped = clamp(mix(vec3(mlum), mapped, 1.14), 0.0, 1.0);
+
+    float vig = 1.0 - smoothstep(0.48, 1.12, dist) * uVignette;
     mapped *= vig;
 
     vec3 srgb = pow(max(mapped, vec3(0.0001)), vec3(1.0 / 2.2));

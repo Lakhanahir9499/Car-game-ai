@@ -17,6 +17,12 @@ enum class TimeOfDay {
     NIGHT,
 }
 
+enum class ControlMode(val label: String) {
+    BOTH("BOTH"),
+    BUTTONS("BUTTONS"),
+    DRAG("DRAG"),
+}
+
 enum class BodyKitType(val label: String, val rideDrop: Float, val camberRad: Float) {
     STOCK("STOCK", 0f, 0f),
     STREET("STREET", -0.04f, -0.03f),
@@ -25,18 +31,18 @@ enum class BodyKitType(val label: String, val rideDrop: Float, val camberRad: Fl
 }
 
 enum class SuspensionMode(val label: String, val stiffness: Float, val damping: Float, val rollScale: Float, val drop: Float) {
-    COMFORT("COMFORT", 60f, 6f, 0.105f, 0f),
-    SPORT("SPORT", 180f, 18f, 0.045f, -0.06f),
-    TRACK("TRACK", 290f, 26f, 0.024f, -0.10f),
+    COMFORT("COMFORT", 78f, 9.5f, 0.088f, 0f),
+    SPORT("SPORT", 175f, 20f, 0.042f, -0.055f),
+    TRACK("TRACK", 280f, 29f, 0.022f, -0.095f),
 }
 
 enum class CarPaint(val label: String, val hex: Int) {
-    CRIMSON("Crimson", 0xE8323C),
-    COBALT("Cobalt", 0x1F6FE5),
-    SUNBURST("Gold", 0xF5A623),
-    EMERALD("Emerald", 0x22B573),
-    PEARL("Pearl", 0xF0F2F5),
-    STEALTH("Stealth", 0x2E313C),
+    CRIMSON("Rosso", 0x9E1B24),
+    COBALT("Navy", 0x1D3B6E),
+    SUNBURST("Bronze", 0x9E6F3A),
+    EMERALD("BRG", 0x1D4A38),
+    PEARL("Quartz", 0xDFE3E8),
+    STEALTH("Graphite", 0x282C34),
 }
 
 data class HudSnapshot(
@@ -54,6 +60,7 @@ data class HudSnapshot(
     val flashAlpha: Float = 0f,
     val speedIntensity: Float = 0f,
     val suspensionMode: SuspensionMode = SuspensionMode.SPORT,
+    val controlMode: ControlMode = ControlMode.BOTH,
     val bodyKit: BodyKitType = BodyKitType.GT3,
     val carPaint: CarPaint = CarPaint.CRIMSON,
     val motionBlurEnabled: Boolean = true,
@@ -73,12 +80,14 @@ class InputState {
     @Volatile var right: Boolean = false
     @Volatile var brake: Boolean = false
     @Volatile var nitro: Boolean = false
+    @Volatile var analogSteer: Float = 0f
 
     fun clear() {
         left = false
         right = false
         brake = false
         nitro = false
+        analogSteer = 0f
     }
 }
 
@@ -97,6 +106,12 @@ class GamePreferences(context: Context) {
         return SuspensionMode.entries.firstOrNull { it.name == raw } ?: SuspensionMode.SPORT
     }
     fun setSuspensionMode(mode: SuspensionMode) = prefs.edit().putString(KEY_SUSPENSION, mode.name).apply()
+
+    fun getControlMode(): ControlMode {
+        val raw = prefs.getString(KEY_CONTROL_MODE, ControlMode.BOTH.name)
+        return ControlMode.entries.firstOrNull { it.name == raw } ?: ControlMode.BOTH
+    }
+    fun setControlMode(mode: ControlMode) = prefs.edit().putString(KEY_CONTROL_MODE, mode.name).apply()
 
     fun getBodyKit(): BodyKitType {
         val raw = prefs.getString(KEY_BODY_KIT, BodyKitType.GT3.name)
@@ -124,6 +139,7 @@ class GamePreferences(context: Context) {
         private const val KEY_BEST_SCORE = "best_score"
         private const val KEY_MUTED = "muted"
         private const val KEY_SUSPENSION = "suspension_mode"
+        private const val KEY_CONTROL_MODE = "control_mode"
         private const val KEY_BODY_KIT = "body_kit"
         private const val KEY_CAR_PAINT = "car_paint"
         private const val KEY_MOTION_BLUR = "motion_blur"
