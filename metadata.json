@@ -1,0 +1,6 @@
+{
+  "name": "Highway Racer 3D",
+  "description": "High-performance 60fps native OpenGL ES 3.0 endless highway car racing game with day/dusk/night cycles, suspension physics, nitro boost, slow-motion crash wrecks, and synthesized engine audio.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
